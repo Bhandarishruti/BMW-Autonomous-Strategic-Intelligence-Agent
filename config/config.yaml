@@ -1,0 +1,62 @@
+company:
+  name: "BMW Group"
+  short_name: "BMW"
+  ticker: "BMW.DE"
+  industry: "Automotive Manufacturing"
+  competitors: ["Mercedes-Benz", "Audi", "Tesla", "BYD", "Volkswagen", "Porsche"]
+  keywords: ["BMW", "Neue Klasse", "iX", "i4", "i7", "Mini", "Rolls-Royce", "BMW Group"]
+
+sources:
+  pressclub_url: "https://www.press.bmwgroup.com/global/channel/Corporate.html"
+  rss_feeds:
+    - "https://www.reuters.com/business/autos-transportation/rss"
+    - "https://insideevs.com/rss/articles/all/"
+    - "https://electrek.co/feed/"
+    - "https://www.autonews.com/rss.xml"
+    - "https://feeds.feedburner.com/TechCrunch/transportation"
+    - "https://www.motortrend.com/feed/"
+    - "https://www.caranddriver.com/rss/all.xml/"
+    - "https://news.google.com/rss/search?q=BMW+electric+vehicle&hl=en-US&gl=US&ceid=US:en"
+    - "https://www.bing.com/news/search?q=BMW&format=rss"
+  wikipedia_topics:
+    - "BMW"
+    - "BMW Group"
+    - "Neue Klasse (BMW)"
+    - "BMW i"
+    - "Electric vehicle"
+    - "BYD Auto"
+    - "Mercedes-Benz"
+    - "Tesla Inc"
+    - "Automotive industry"
+    - "Electric vehicle battery"
+    - "Autonomous car"
+    - "Hydrogen vehicle"
+  hackernews_query: "BMW"
+  hackernews_max: 30
+  newsapi_query: "BMW Group OR BMW electric vehicle OR BMW Neue Klasse"
+  newsapi_max: 50
+
+collection:
+  min_documents: 100
+  max_docs_per_source: 80
+  pressclub_pages_to_scrape: 3
+
+storage:
+  chroma_path: "./data/chroma"
+  raw_path: "./data/raw"
+  processed_path: "./data/processed"
+  collection_name: "bmw_documents"
+
+embeddings:
+  model: "BAAI/bge-small-en-v1.5"
+  batch_size: 32
+
+llm:
+  temperature: 0.2
+  max_tokens: 1500
+
+retrieval:
+  top_k_dense: 10
+  top_k_bm25: 10
+  top_k_final: 6
+  rrf_k: 60
