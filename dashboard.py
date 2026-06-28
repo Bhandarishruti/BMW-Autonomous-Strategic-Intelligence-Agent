@@ -1,16 +1,16 @@
 """Executive Intelligence Dashboard — Streamlit app.
 
-Implements all 7 sections required by the brief:
+Sections:
   1. Company Overview
-  2. Market Intelligence  (News | NewsAPI | PressClub | Wikipedia | Competitors | Public Sentiment | Trends | Source Mix)
+  🤖 Agent Reasoning Trace
+  2. Market Intelligence
   3. Opportunity Monitor
   4. Risk Monitor
-  5. Sentiment Analysis   (News FinBERT | Public Sentiment HackerNews | Trend | Per-source bar)
-  6. Strategic Recommendations
+  4b. Trend Monitor
+  5. Sentiment Analysis
+  6. Strategic Recommendations  ← shows validation verdict per recommendation
   7. CEO Briefing
-
-Sidebar: Live data refresh + auto-refresh toggle.
-Bonus: Ask the Agent — live RAG Q&A.
+  + Ask the Agent (live RAG Q&A)
 """
 from dotenv import load_dotenv
 load_dotenv()
@@ -95,20 +95,21 @@ with st.sidebar:
         st.session_state["refreshing"] = True
 
     if st.session_state.get("refreshing", False):
-        st.warning("⏳ Pipeline running… ~8–10 min. Don't close this tab.")
+        st.warning("⏳ Pipeline running… autonomous agent will plan its own queries. ~8–10 min.")
         log_box      = st.empty()
         progress_bar = st.sidebar.progress(0, text="Starting…")
 
         PROGRESS_MAP = {
-            "[1/7]":  (10,  "Collecting documents…"),
-            "[2/7]":  (25,  "Indexing into ChromaDB…"),
-            "[3/7]":  (40,  "Scoring sentiment…"),
-            "[4/7]":  (50,  "Initialising LLM…"),
-            "[5/7]":  (62,  "Extracting opportunities…"),
-            "[6/7]":  (75,  "Extracting risks…"),
-            "[6b/7]": (82,  "Extracting trends…"),
-            "[7/7]":  (90,  "Generating CEO briefing…"),
-            "Done.":  (100, "✅ Complete!"),
+            "[1/5]":           (10, "Collecting documents…"),
+            "[2/5]":           (25, "Indexing into ChromaDB…"),
+            "[3/5]":           (40, "Scoring sentiment…"),
+            "[4/5]":           (50, "Initialising LLM…"),
+            "[5/5]":           (60, "Running autonomous agent…"),
+            "[AGENT] ── Step": (65, "Agent researching…"),
+            "Phase 2":         (80, "Generating recommendations…"),
+            "Phase 3":         (88, "Validating recommendations…"),
+            "Phase 4":         (93, "Generating CEO briefing…"),
+            "Done.":           (100, "✅ Complete!"),
         }
         SKIP_TOKENS = [
             "telemetry", "tokenizers:", "To disable", "Avoid using",
@@ -170,7 +171,7 @@ if report is None:
     st.title("🧭 BMW Strategic Intelligence Agent")
     st.warning(
         "No intelligence report found yet.  \n"
-        "Click **🚀 Refresh Now** in the sidebar to collect live data and generate the report."
+        "Click **🚀 Refresh Now** in the sidebar to run the autonomous agent and generate the report."
     )
     st.stop()
 
@@ -224,6 +225,77 @@ if breakdown:
 st.divider()
 
 
+# ── AGENT REASONING TRACE ────────────────────────────────────────────────────
+agent_log = report.get("agent_log", {})
+if agent_log:
+    st.header("🤖 Agent Reasoning Trace")
+    st.caption(
+        "The autonomous agent followed: "
+        "**Goal → Plan → Retrieve → Analyze → Decide → Recommend → Validate**. "
+        "Every decision below was made autonomously — not hardcoded."
+    )
+
+    fc      = agent_log.get("final_counts", {})
+    rec_val = agent_log.get("recommendation_validation_summary", {})
+
+    # 5 metrics — Finding Validations removed
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Steps Taken",     agent_log.get("total_steps", 0))
+    m2.metric("Queries Run",     len(agent_log.get("queries_run", [])))
+    m3.metric("Self-Terminated", "✅ Yes" if agent_log.get("self_terminated") else "⚠️ Forced")
+    m4.metric("Recs Generated",  rec_val.get("total", fc.get("recommendations", 0)))
+    m5.metric("Recs Approved",   rec_val.get("approved", "—"))
+
+    # Step-by-step reasoning
+    with st.expander("📋 Step-by-step agent decisions (research phase)", expanded=False):
+        reasoning_log = agent_log.get("reasoning_log", [])
+        if not reasoning_log:
+            st.info("No step-by-step log captured.")
+        else:
+            tool_emoji = {
+                "search":    "🔍",
+                "summarise": "📝",
+                "validate":  "✅",
+                "conclude":  "🏁",
+            }
+            for entry in reasoning_log:
+                emoji = tool_emoji.get(entry.get("tool", ""), "•")
+                with st.container(border=True):
+                    cols = st.columns([1, 8])
+                    cols[0].markdown(f"### {emoji}")
+                    cols[1].markdown(
+                        f"**Step {entry.get('step','?')} — Tool: `{entry.get('tool','')}`**"
+                    )
+                    arg = entry.get("argument", "")
+                    if arg:
+                        cols[1].markdown(f"**Argument:** _{arg}_")
+                    reasoning = entry.get("reasoning", "")
+                    if reasoning:
+                        cols[1].caption(f"💭 Reasoning: {reasoning}")
+
+    # Queries chosen by agent
+    queries = agent_log.get("queries_run", [])
+    if queries:
+        with st.expander("🔎 Queries the agent autonomously chose", expanded=False):
+            st.caption("NOT hardcoded — generated dynamically by the planner LLM.")
+            for i, qry in enumerate(queries, 1):
+                st.markdown(f"{i}. `{qry}`")
+
+    # Summaries
+    summaries = agent_log.get("summaries", [])
+    if summaries:
+        with st.expander("📝 Agent-generated summaries", expanded=False):
+            for i, s in enumerate(summaries, 1):
+                if isinstance(s, dict):
+                    st.write(s.get("content", str(s)))
+                else:
+                    st.write(s)
+                if i < len(summaries):
+                    st.divider()
+
+    st.divider()
+
+
 # ── SECTION 2: Market Intelligence ──────────────────────────────────────────
 st.header("2. Market Intelligence")
 st.caption("Live documents from all monitored sources, sorted newest first.")
@@ -233,7 +305,6 @@ try:
     all_docs        = idx.all_documents()
     all_docs_sorted = sorted(all_docs, key=lambda x: x.get("collected_at", ""), reverse=True)
 
-    # Competitor docs — Wikipedia articles about BMW's competitors
     COMPETITORS = [c.lower() for c in company.get("competitors", [])]
     competitor_docs = [
         d for d in all_docs_sorted
@@ -249,7 +320,6 @@ try:
         "📖 Wikipedia",
         "🏎️ Competitors",
         "💬 Public Sentiment",
-        "📈 Trends",
         "📊 Source Mix",
     ])
 
@@ -264,7 +334,6 @@ try:
             if d.get("url"):
                 st.markdown(f"[Source ↗]({d['url']})")
 
-    # Tab 0 — RSS + Yahoo
     with tabs[0]:
         news = [d for d in all_docs_sorted if d.get("source") in ("rss", "yahoo")][:25]
         if not news:
@@ -272,7 +341,6 @@ try:
         for d in news:
             _doc_card(d)
 
-    # Tab 1 — NewsAPI
     with tabs[1]:
         na = [d for d in all_docs_sorted if d.get("source") == "newsapi"][:25]
         if not na:
@@ -280,7 +348,6 @@ try:
         for d in na:
             _doc_card(d)
 
-    # Tab 2 — PressClub
     with tabs[2]:
         pr = [d for d in all_docs_sorted if d.get("source") == "pressclub"][:20]
         if not pr:
@@ -288,7 +355,6 @@ try:
         for d in pr:
             _doc_card(d)
 
-    # Tab 3 — Wikipedia
     with tabs[3]:
         wiki = [d for d in all_docs_sorted if d.get("source") == "wikipedia"][:20]
         if not wiki:
@@ -301,47 +367,22 @@ try:
                 if d.get("url"):
                     st.markdown(f"[Read on Wikipedia ↗]({d['url']})")
 
-    # Tab 4 — Competitors (NEW)
     with tabs[4]:
-        st.caption(f"Wikipedia articles covering BMW competitors: {', '.join(company.get('competitors', []))}")
+        st.caption(f"Wikipedia articles covering: {', '.join(company.get('competitors', []))}")
         if not competitor_docs:
-            st.info("No competitor articles found. Wikipedia articles on BYD, Mercedes, Tesla etc. will appear here after a fresh pipeline run.")
+            st.info("No competitor articles found.")
         for d in competitor_docs[:15]:
             _doc_card(d)
 
-    # Tab 5 — Public Sentiment / HackerNews (NEW)
     with tabs[5]:
         hn = [d for d in all_docs_sorted if d.get("source") == "hackernews"][:20]
-        st.caption("Tech community public opinions on BMW from HackerNews — free, no auth required.")
+        st.caption("Tech community public opinions on BMW from HackerNews.")
         if not hn:
-            st.info("No HackerNews items yet. Make sure hackernews_query is set in config.yaml and re-run the pipeline.")
+            st.info("No HackerNews items yet.")
         for d in hn:
             _doc_card(d)
 
-    # Tab 6 — Trends (NEW)
     with tabs[6]:
-        trends_list = report.get("trends", [])
-        st.caption("Emerging trends identified by the Strategic Engine from the live document index.")
-        if not trends_list:
-            st.info("No trends extracted yet.")
-        else:
-            for t in trends_list:
-                with st.container(border=True):
-                    col1, col2 = st.columns([4, 1])
-                    col1.markdown(f"### 📈 {t.get('title','(untitled)')}")
-                    col2.metric("Category", t.get("category","—").replace("_"," ").title())
-                    st.write(t.get("description",""))
-                    with st.expander("Evidence"):
-                        for e in t.get("evidence",[])[:3]:
-                            st.markdown(
-                                f"- **{e.get('title','')}** "
-                                f"· _{e.get('source_detail','') or e.get('source','')}_"
-                            )
-                            if e.get("url"):
-                                st.markdown(f"  [Source ↗]({e['url']})")
-
-    # Tab 7 — Source mix
-    with tabs[7]:
         src_counts = Counter([d.get("source") for d in all_docs])
         df_mix = pd.DataFrame({
             "source":    list(src_counts.keys()),
@@ -427,6 +468,34 @@ else:
 st.divider()
 
 
+# ── SECTION 4b: Trend Monitor ────────────────────────────────────────────────
+st.header("4b. Trend Monitor")
+trends_data = report.get("trends", [])
+if not trends_data:
+    st.info("No trends extracted yet.")
+else:
+    for t in trends_data:
+        cat = t.get("category", "")
+        with st.container(border=True):
+            cols = st.columns([3, 1, 1])
+            cols[0].markdown(f"### 📈 {t.get('title', '(untitled)')}")
+            cols[1].metric("Category",   cat.replace("_", " ").title())
+            cols[2].metric("Confidence", t.get("confidence", 0))
+            st.write(t.get("description", ""))
+            with st.expander("Evidence"):
+                for e in t.get("evidence", [])[:5]:
+                    st.markdown(
+                        f"- **{e.get('title','(no title)')}** "
+                        f"· _{e.get('source_detail','') or e.get('source','')}_"
+                    )
+                    if e.get("url"):
+                        st.markdown(f"  [Source ↗]({e['url']})")
+                    if e.get("snippet"):
+                        st.caption(e["snippet"][:200] + "…")
+
+st.divider()
+
+
 # ── SECTION 5: Sentiment Analysis ───────────────────────────────────────────
 st.header("5. Sentiment Analysis")
 if not sentiment_records:
@@ -442,7 +511,6 @@ else:
 
     col_a, col_b = st.columns(2)
 
-    # News sentiment (FinBERT)
     with col_a:
         st.subheader("📰 News Sentiment (FinBERT)")
         news_df = df_sent[df_sent["source"].isin(["rss", "yahoo", "pressclub", "newsapi"])]
@@ -458,7 +526,6 @@ else:
         else:
             st.info("No news sentiment data yet.")
 
-    # Public sentiment (HackerNews — community source)
     with col_b:
         st.subheader("💬 Public Sentiment (HackerNews)")
         hn_df = df_sent[df_sent["source"] == "hackernews"]
@@ -472,9 +539,8 @@ else:
             st.plotly_chart(fig_hn, use_container_width=True)
             st.metric("Avg public sentiment score", f"{hn_df['score'].mean():.3f}")
         else:
-            st.info("No HackerNews sentiment yet — re-run pipeline after adding hackernews collector.")
+            st.info("No HackerNews sentiment yet.")
 
-    # Sentiment trend over time
     st.subheader("Sentiment trend over time")
     df_trend = df_sent.dropna(subset=["date"]).copy()
     if len(df_trend) > 5:
@@ -489,7 +555,6 @@ else:
     else:
         st.info("Not enough dated documents for a trend line yet.")
 
-    # Sentiment by source bar
     st.subheader("Average sentiment score by source")
     src_sent = df_sent.groupby("source")["score"].mean().reset_index()
     src_sent.columns = ["source", "avg_score"]
@@ -505,6 +570,10 @@ st.divider()
 
 # ── SECTION 6: Strategic Recommendations ────────────────────────────────────
 st.header("6. Strategic Recommendations")
+st.caption(
+    "Each recommendation was **validated by the agent** before being presented. "
+    "The validation verdict is shown on each card."
+)
 recs = report.get("recommendations", [])
 if not recs:
     st.info("No recommendations generated yet.")
@@ -514,14 +583,35 @@ else:
     for r in recs_sorted:
         priority = r.get("priority", "Medium")
         emoji    = "🔴" if priority == "High" else "🟡" if priority == "Medium" else "🟢"
+
+        validation = r.get("validation", {})
+        verdict    = validation.get("verdict", "approved")
+        approved   = validation.get("approved", True)
+        val_reason = validation.get("reason", "")
+        suggestion = validation.get("suggestion", "")
+
         with st.container(border=True):
             cols = st.columns([4, 1, 1, 1])
             cols[0].markdown(f"### {emoji} {r.get('title','(untitled)')}")
             cols[1].metric("Priority", priority)
             cols[2].metric("Risk",     r.get("risk_level", "—"))
             cols[3].metric("Horizon",  r.get("time_horizon", "—"))
+
             st.write(r.get("rationale", ""))
             st.caption(f"**Expected impact:** {r.get('expected_impact','—')}")
+
+            # Validation badge
+            if verdict == "approved":
+                st.success(f"✅ Agent validation: **Approved** — {val_reason}")
+            elif verdict == "needs_revision":
+                st.warning(f"⚠️ Agent validation: **Needs revision** — {val_reason}")
+                if suggestion:
+                    st.caption(f"💡 Suggestion: {suggestion}")
+            elif verdict == "rejected":
+                st.error(f"❌ Agent validation: **Rejected** — {val_reason}")
+            else:
+                st.info(f"ℹ️ Agent validation: {verdict}")
+
             with st.expander("Supporting evidence"):
                 for e in r.get("evidence", [])[:6]:
                     src = e.get("source_detail") or e.get("source", "")

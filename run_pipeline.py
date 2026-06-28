@@ -1,8 +1,16 @@
-"""End-to-end pipeline. Run with: python run_pipeline.py
+"""End-to-end pipeline with Autonomous Agent.
 
-Sources: PressClub | RSS | Wikipedia | Yahoo Finance | NewsAPI | HackerNews
+Full workflow implemented in one engine (autonomous_agent.py):
+  Goal → Plan → Retrieve → Analyze → Decide → Recommend → Validate
+
+Steps:
+  1. Collect    — 6 sources
+  2. Index      — ChromaDB + BM25
+  3. Sentiment  — FinBERT + VADER (separate from agent)
+  4. LLM init   — Qwen3 8B via Ollama
+  5. Agent run  — autonomous research + recommendations + validation
+  6. Persist    — save report + agent log
 """
-import os
 import json
 from pathlib import Path
 from dotenv import load_dotenv
@@ -16,20 +24,19 @@ from src.indexer import HybridIndex
 from src.sentiment import SentimentAnalyzer
 from src.llm_client import LLMClient
 from src.autonomous_agent import AutonomousStrategicAgent
-from src.ceo_agent import CEOAgent
 
 
 def main():
     load_dotenv()
-    cfg = load_config("config/config.yaml")
+    cfg     = load_config("config/config.yaml")
     company = cfg["company"]
+
     print(f"=== Autonomous Strategic Intelligence Agent: {company['name']} ===")
     print(f"=== Run started at {iso_now()} ===\n")
 
-    # --- Step 1: Collect ---
-    print("[1/7] Collecting documents from sources...")
+    # ── Step 1: Collect ────────────────────────────────────────────────────
+    print("[1/5] Collecting documents from sources...")
     docs = []
-
     docs += collect_pressclub(
         cfg["sources"]["pressclub_url"],
         pages=cfg["collection"]["pressclub_pages_to_scrape"],
@@ -59,101 +66,107 @@ def main():
 
     docs = deduplicate(docs)
     print(f"  -> {len(docs)} unique documents")
-
     if len(docs) < cfg["collection"]["min_documents"]:
         print(f"  WARNING: only {len(docs)} docs. Continuing anyway.")
 
     raw_path = Path(cfg["storage"]["raw_path"]) / "documents.jsonl"
     save_jsonl(docs, raw_path)
-    print(f"  -> saved raw to {raw_path}")
+    print(f"  -> saved to {raw_path}")
 
-    # --- Step 2: Index ---
-    print("\n[2/7] Indexing into ChromaDB + BM25...")
-    index = HybridIndex(cfg)
+    # ── Step 2: Index ──────────────────────────────────────────────────────
+    print("\n[2/5] Indexing into ChromaDB + BM25...")
+    index    = HybridIndex(cfg)
     index.index_documents(docs)
+    all_docs = index.all_documents()
     print(f"  -> total docs in index: {index.count()}")
 
-    # --- Step 3: Sentiment ---
-    print("\n[3/7] Scoring sentiment...")
-    sa = SentimentAnalyzer()
-    all_docs = index.all_documents()
+    # ── Step 3: Sentiment ──────────────────────────────────────────────────
+    print("\n[3/5] Scoring sentiment (FinBERT + VADER)...")
+    sa          = SentimentAnalyzer()
     sent_scores = sa.score_corpus(all_docs)
-    sent_path = Path(cfg["storage"]["processed_path"]) / "sentiment.json"
+    sent_path   = Path(cfg["storage"]["processed_path"]) / "sentiment.json"
     sent_path.parent.mkdir(parents=True, exist_ok=True)
     with open(sent_path, "w", encoding="utf-8") as f:
         json.dump(sent_scores, f, indent=2)
     print(f"  -> {len(sent_scores)} sentiment scores written")
 
-    # --- Step 4: LLM ---
-    print("\n[4/7] Initialising LLM client...")
+    # ── Step 4: LLM ───────────────────────────────────────────────────────
+    print("\n[4/5] Initialising LLM client (Qwen3 8B via Ollama)...")
     llm = LLMClient(
         temperature=cfg["llm"]["temperature"],
         max_tokens=cfg["llm"]["max_tokens"],
     )
 
-    # --- Step 5: Autonomous Agent ---
-    print("\n[5/7] Running Autonomous Strategic Intelligence Agent...")
-    print("  -> Agent will plan its own queries, use tools, and self-terminate")
+    # ── Step 5: Autonomous Agent ──────────────────────────────────────────
+    print("\n[5/5] Running Autonomous Strategic Intelligence Agent...")
+    print("  Workflow: Plan → Retrieve → Analyze → Decide → Recommend → Validate\n")
 
     agent = AutonomousStrategicAgent(index=index, llm=llm, cfg=cfg)
-    agent_results = agent.run(
-        goal=f"Perform a full strategic analysis of {company['name']}: extract opportunities, risks, and trends from the collected documents."
+
+    goal = (
+        f"You are a strategic intelligence agent for {company['name']}. "
+        f"Your goal is to identify strategic opportunities, risks, and trends "
+        f"from the collected documents. Plan your research, search the knowledge "
+        f"base, validate your key findings, summarise your intelligence, then "
+        f"conclude. After concluding, generate CEO recommendations and validate "
+        f"each recommendation before presenting it."
     )
 
-    opportunities = agent_results.get("opportunities", [])
-    risks = agent_results.get("risks", [])
-    trends = agent_results.get("trends", [])
-    agent_log = agent_results.get("agent_log", {})
+    results = agent.run(goal=goal, company_name=company["name"])
 
-    print(f"  -> Agent completed in {agent_log.get('total_steps', '?')} steps")
-    print(f"  -> Queries run by agent: {len(agent_log.get('queries_run', []))}")
+    opportunities   = results.get("opportunities", [])
+    risks           = results.get("risks", [])
+    trends          = results.get("trends", [])
+    recommendations = results.get("recommendations", [])
+    briefing        = results.get("briefing", "")
+    agent_log       = results.get("agent_log", {})
+
+    fc = agent_log.get("final_counts", {})
+    print(f"\n  -> Agent completed in {agent_log.get('total_steps','?')} steps")
     print(f"  -> Self-terminated: {agent_log.get('self_terminated', False)}")
-    print(f"  -> {len(opportunities)} opportunities")
-    print(f"  -> {len(risks)} risks")
-    print(f"  -> {len(trends)} trends")
+    print(f"  -> Queries run: {len(agent_log.get('queries_run', []))}")
+    print(f"  -> Finding validations: {fc.get('validations_total',0)} "
+          f"({fc.get('validations_supported',0)} supported)")
+    print(f"  -> {fc.get('opportunities',0)} opportunities")
+    print(f"  -> {fc.get('risks',0)} risks")
+    print(f"  -> {fc.get('trends',0)} trends")
+    print(f"  -> {fc.get('recommendations',0)} recommendations "
+          f"({fc.get('recommendations_approved',0)} approved after validation)")
 
-    # --- Step 6: CEO ---
-    print("\n[6/7] Generating CEO recommendations + briefing...")
-    ceo = CEOAgent(llm, company_name=company["name"])
-    recommendations = ceo.generate_recommendations(opportunities, risks, trends)
-    print(f"  -> {len(recommendations)} recommendations")
-    briefing = ceo.generate_briefing(opportunities, risks, trends, recommendations)
-    print("  -> briefing generated")
-
-    # --- Step 7: Persist ---
-    print("\n[7/7] Saving intelligence report...")
+    # ── Persist ────────────────────────────────────────────────────────────
     out = {
         "generated_at": iso_now(),
-        "company": company,
+        "company":      company,
         "stats": {
             "n_documents": index.count(),
-            "n_sources": len(set(d["source"] for d in all_docs)),
-            "sources": sorted(list(set(d["source"] for d in all_docs))),
+            "n_sources":   len(set(d["source"] for d in all_docs)),
+            "sources":     sorted(list(set(d["source"] for d in all_docs))),
             "source_breakdown": {
                 src: len([d for d in all_docs if d.get("source") == src])
                 for src in sorted(set(d["source"] for d in all_docs))
             },
         },
-        "agent_log": agent_log,
-        "opportunities": opportunities,
-        "risks": risks,
-        "trends": trends,
+        "agent_log":       agent_log,
+        "opportunities":   opportunities,
+        "risks":           risks,
+        "trends":          trends,
         "recommendations": recommendations,
-        "briefing": briefing,
+        "briefing":        briefing,
     }
 
     out_path = Path(cfg["storage"]["processed_path"]) / "intelligence_report.json"
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(out, f, indent=2, ensure_ascii=False)
 
-    # Also save agent log separately for inspection
     log_path = Path(cfg["storage"]["processed_path"]) / "agent_log.json"
     with open(log_path, "w", encoding="utf-8") as f:
         json.dump(agent_log, f, indent=2, ensure_ascii=False)
 
-    print(f"\n=== Done. Report saved to {out_path} ===")
-    print(f"=== Agent log saved to {log_path} ===")
-    print(f"=== Total documents indexed: {index.count()} ===")
+    print(f"\n{'='*60}")
+    print(f"=== Done. Report: {out_path} ===")
+    print(f"=== Agent log:    {log_path} ===")
+    print(f"=== Documents:    {index.count()} ===")
+    print(f"{'='*60}")
     print("Now run:  python -m streamlit run dashboard.py")
 
 

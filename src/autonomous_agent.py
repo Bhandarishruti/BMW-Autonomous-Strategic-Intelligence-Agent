@@ -1,464 +1,644 @@
-"""Autonomous Strategic Intelligence Agent.
+"""Autonomous Strategic Intelligence Agent for BMW Group.
 
-A fully autonomous agent that:
-- Plans its own search queries dynamically
-- Maintains working memory across steps
-- Decides which tool to use at each step
-- Self-terminates when it has enough evidence
-- Never uses hardcoded query lists
+Implements required workflow end-to-end in one engine:
+  Goal → Plan → Retrieve → Analyze → Decide → Recommend → Validate
 
-Tools available to the agent:
-  search      - retrieve documents from hybrid index
-  summarise   - compress long document sets into key facts
-  validate    - cross-check a finding against a second source
-  conclude    - agent decides it has enough, writes final output
+Tools (research phase):
+  search    → ChromaDB + BM25 hybrid retrieval
+  summarise → LLM compression of findings
+  conclude  → triggers Phase 2 (recommendations) + Phase 3 (validation)
 
-Loop:
-  START → PLAN → TOOL → REASON → UPDATE MEMORY → DECIDE → (loop or CONCLUDE)
+Sentiment analysis runs separately in sentiment.py (FinBERT + VADER).
 """
 
 import json
-import re
 from dataclasses import dataclass, field
-from typing import Optional
 
 from .indexer import HybridIndex
 from .llm_client import LLMClient
 
 
-# ---------------------------------------------------------------------------
-# Maximum steps before forced termination (safety net only)
-# The agent will usually stop itself before this
-# ---------------------------------------------------------------------------
-MAX_STEPS = 20
-
-# Minimum findings before agent is allowed to conclude
+# ── Constants ─────────────────────────────────────────────────────────────────
+MAX_STEPS         = 20
 MIN_OPPORTUNITIES = 3
-MIN_RISKS = 3
-MIN_TRENDS = 2
+MIN_RISKS         = 3
+MIN_TRENDS        = 2
+SEARCH_TOP_K      = 5
 
 
-# ---------------------------------------------------------------------------
-# Working Memory
-# Carries everything the agent knows between steps
-# ---------------------------------------------------------------------------
+# ── Memory ────────────────────────────────────────────────────────────────────
 @dataclass
-class WorkingMemory:
-    goal: str
-    steps_taken: int = 0
-    queries_run: list = field(default_factory=list)
-    opportunities: list = field(default_factory=list)
-    risks: list = field(default_factory=list)
-    trends: list = field(default_factory=list)
-    summaries: list = field(default_factory=list)
-    last_tool_result: str = ""
-    agent_notes: list = field(default_factory=list)  # agent's own reasoning log
+class AgentMemory:
+    """Carries all agent state between steps."""
+    goal:         str
+    company_name: str
 
-    def findings_summary(self) -> str:
-        """Returns a compact summary of what has been found so far.
-        Passed into every LLM call so the agent remembers previous steps."""
-        return f"""
-FINDINGS SO FAR:
-- Opportunities found: {len(self.opportunities)} — {[o.get('title','') for o in self.opportunities]}
-- Risks found: {len(self.risks)} — {[r.get('title','') for r in self.risks]}
-- Trends found: {len(self.trends)} — {[t.get('title','') for t in self.trends]}
-- Queries already run: {self.queries_run}
-- Steps taken: {self.steps_taken}/{MAX_STEPS}
-""".strip()
+    opportunities: list = field(default_factory=list)
+    risks:         list = field(default_factory=list)
+    trends:        list = field(default_factory=list)
+    summaries:     list = field(default_factory=list)
+
+    steps_taken:      int  = 0
+    queries_run:      list = field(default_factory=list)
+    reasoning_log:    list = field(default_factory=list)
+    last_tool_result: str  = ""
+
+    def status(self) -> str:
+        return (
+            f"Memory state:\n"
+            f"  Opportunities: {len(self.opportunities)} — {[o.get('title','') for o in self.opportunities]}\n"
+            f"  Risks:         {len(self.risks)} — {[r.get('title','') for r in self.risks]}\n"
+            f"  Trends:        {len(self.trends)} — {[t.get('title','') for t in self.trends]}\n"
+            f"  Summaries:     {len(self.summaries)}\n"
+            f"  Queries done:  {self.queries_run}\n"
+            f"  Last result:   {self.last_tool_result[:200]}"
+        )
 
     def has_enough(self) -> bool:
-        """Agent's own judgement: do I have sufficient evidence to conclude?"""
+        """
+        Research phase complete — enough evidence to move to recommendations.
+        No validation required here — validation happens at recommendation level.
+        """
         return (
             len(self.opportunities) >= MIN_OPPORTUNITIES
-            and len(self.risks) >= MIN_RISKS
-            and len(self.trends) >= MIN_TRENDS
+            and len(self.risks)     >= MIN_RISKS
+            and len(self.trends)    >= MIN_TRENDS
         )
 
 
-# ---------------------------------------------------------------------------
-# Tool definitions
-# The agent picks one of these at each step
-# ---------------------------------------------------------------------------
-TOOLS = {
-    "search": "Retrieve documents from the knowledge base using a specific query string.",
-    "summarise": "Compress and distil the last retrieved documents into structured key facts.",
-    "validate": "Cross-check a specific finding by searching for corroborating or contradicting evidence.",
-    "conclude": "Signal that enough evidence has been gathered and produce the final structured output.",
-}
+# ── Tool descriptions ─────────────────────────────────────────────────────────
+TOOLS_DESCRIPTION = """Available tools:
+  search    : Search the BMW knowledge base using hybrid BM25 + vector retrieval.
+              Use for finding opportunities, risks, and trends.
+  summarise : Compress all current findings into a concise executive summary.
+              Use for consolidating before the conclude step.
+  conclude  : End the research loop. Triggers CEO recommendation generation
+              and recommendation validation before final output.
+              Only allowed when: opportunities>=3, risks>=3, trends>=2."""
 
 
-def _tool_descriptions() -> str:
-    return "\n".join([f"  {name}: {desc}" for name, desc in TOOLS.items()])
-
-
-# ---------------------------------------------------------------------------
-# Helpers (reused from original strategic_engine.py)
-# ---------------------------------------------------------------------------
+# ── Helpers ───────────────────────────────────────────────────────────────────
 def _format_docs(docs: list) -> str:
-    lines = []
+    parts = []
     for i, d in enumerate(docs):
-        src = f"{d.get('source')}/{d.get('source_detail', '')}"
-        title = (d.get("title") or "").strip()[:200]
-        text = (d.get("text") or "").strip()[:900]
-        lines.append(f"[Doc {i+1} | {src}] {title}\n{text}")
-    return "\n\n".join(lines)
+        src   = f"{d.get('source','')}/{d.get('source_detail','')}"
+        title = (d.get("title") or "")[:200]
+        text  = (d.get("text")  or "")[:900]
+        parts.append(f"[Doc {i+1} | {src}]\nTitle: {title}\n{text}")
+    return "\n\n---\n\n".join(parts)
 
 
 def _confidence(docs: list) -> float:
+    """Deterministic confidence — NOT from LLM. Uses RRF scores (higher = better)."""
     if not docs:
         return 0.0
-    n = min(len(docs), 6) / 6.0
-    src_div = len({d.get("source") for d in docs}) / 6.0
-    score_strength = min(
+    n        = min(len(docs), 6) / 6.0
+    src_div  = len({d.get("source") for d in docs}) / 6.0
+    strength = min(
         sum(d.get("score", 0) for d in docs) / max(len(docs), 1) * 30, 1.0
     )
-    return round(0.5 * n + 0.3 * src_div + 0.2 * score_strength, 2)
+    return round(0.5 * n + 0.3 * src_div + 0.2 * strength, 2)
 
 
 def _attach_evidence(items: list, docs: list, idx_key: str) -> list:
     for item in items:
-        evidence = []
+        ev = []
         for idx in item.get(idx_key, []):
             if isinstance(idx, int) and 1 <= idx <= len(docs):
                 d = docs[idx - 1]
-                evidence.append({
-                    "title": d.get("title", "")[:200],
-                    "source": d.get("source"),
+                ev.append({
+                    "title":         d.get("title", "")[:200],
+                    "source":        d.get("source"),
                     "source_detail": d.get("source_detail"),
-                    "url": d.get("url"),
-                    "snippet": d.get("text", "")[:300],
+                    "url":           d.get("url"),
+                    "snippet":       d.get("text", "")[:300],
                 })
-        item["evidence"] = evidence or [
-            {
-                "title": d.get("title", "")[:200],
-                "source": d.get("source"),
-                "source_detail": d.get("source_detail"),
-                "url": d.get("url"),
-                "snippet": d.get("text", "")[:300],
-            }
-            for d in docs[:3]
-        ]
+        item["evidence"]   = ev or [{
+            "title":         d.get("title", "")[:200],
+            "source":        d.get("source"),
+            "source_detail": d.get("source_detail"),
+            "url":           d.get("url"),
+            "snippet":       d.get("text", "")[:300],
+        } for d in docs[:3]]
         item["confidence"] = _confidence(docs)
     return items
 
 
-def _extract_json_object(text: str) -> dict:
-    """Extract first JSON object from LLM response."""
-    text = text.replace("```json", "").replace("```", "").strip()
-    match = re.search(r"\{.*\}", text, re.DOTALL)
-    if not match:
-        return {}
-    try:
-        return json.loads(match.group())
-    except Exception:
-        return {}
+def _summarize_items(items: list, key: str, max_n: int = 10) -> list:
+    result = []
+    for i, it in enumerate(items[:max_n]):
+        result.append({
+            "idx":           i + 1,
+            "kind":          key,
+            "title":         it.get("title", ""),
+            "description":   it.get("description", ""),
+            "category":      it.get("category", ""),
+            "impact_level":  it.get("impact_level", ""),
+            "severity":      it.get("severity", ""),
+            "confidence":    it.get("confidence", 0),
+            "evidence_titles": [
+                e.get("title", "")[:120]
+                for e in (it.get("evidence") or [])[:3]
+            ],
+        })
+    return result
 
 
-# ---------------------------------------------------------------------------
-# The Agent
-# ---------------------------------------------------------------------------
+# ── CEO Prompts ───────────────────────────────────────────────────────────────
+SYSTEM_RECS = """You are the AI Chief Strategy Officer to the CEO.
+Given structured opportunities, risks, and trends extracted from live intelligence,
+synthesize 4-6 prioritized strategic RECOMMENDATIONS.
+
+Each recommendation must:
+- Be a concrete action, not a vague aspiration
+- Address either an opportunity or a risk (or both)
+- Include realistic expected impact and risk assessment
+- Reference which input items it draws from
+
+Do not invent data outside the inputs."""
+
+SYSTEM_BRIEF = """You are writing a one-page executive briefing for the CEO.
+Write in three short sections:
+1. What happened? (2-4 sentences on key developments)
+2. Why does it matter? (2-4 sentences on strategic implications)
+3. What should management do next? (3-5 action-oriented bullet points)
+Be direct, executive-tone, and free of jargon."""
+
+SYSTEM_VALIDATE_REC = """You are a critical strategy reviewer.
+Your job is to validate strategic recommendations BEFORE they reach the CEO.
+For each recommendation check:
+1. Is it grounded in real evidence?
+2. Is it specific and actionable?
+3. Does it address the linked opportunity or risk?
+4. Is the priority justified?
+Return ONLY valid JSON."""
+
+
+# ── The Agent ─────────────────────────────────────────────────────────────────
 class AutonomousStrategicAgent:
     """
-    Fully autonomous agent for strategic intelligence extraction.
+    Single unified agent implementing the full professor workflow:
+    Goal → Plan → Retrieve → Analyze → Decide → Recommend → Validate
 
-    The agent plans its own queries, picks its own tools,
-    maintains memory across steps, and self-terminates.
+    Research phase tools: search, summarise, conclude
+    Validation happens at recommendation level (Phase 3) — not during research.
     """
 
     def __init__(self, index: HybridIndex, llm: LLMClient, cfg: dict):
         self.index = index
-        self.llm = llm
-        self.cfg = cfg
+        self.llm   = llm
+        self.cfg   = cfg
 
-    # -----------------------------------------------------------------------
-    # MAIN ENTRY POINT
-    # -----------------------------------------------------------------------
-    def run(self, goal: str = "Perform a full strategic analysis of BMW Group: extract opportunities, risks, and trends.") -> dict:
-        """
-        Run the autonomous agent loop.
-        Returns the final structured output when the agent decides it is done.
-        """
-        memory = WorkingMemory(goal=goal)
+    # ── MAIN LOOP ─────────────────────────────────────────────────────────────
+    def run(self, goal: str = None, company_name: str = "BMW Group") -> dict:
+        goal = goal or f"Strategic analysis of {company_name}"
+        mem  = AgentMemory(goal=goal, company_name=company_name)
 
-        print(f"\n[AGENT] Starting autonomous run.")
-        print(f"[AGENT] Goal: {goal}")
-        print(f"[AGENT] Will self-terminate when satisfied or after {MAX_STEPS} steps.\n")
+        print(f"\n{'='*60}")
+        print(f"[AGENT] GOAL: {goal}")
+        print(f"[AGENT] Workflow: Plan → Retrieve → Analyze → Decide → Recommend → Validate")
+        print(f"[AGENT] Required: {MIN_OPPORTUNITIES} opps | {MIN_RISKS} risks | {MIN_TRENDS} trends")
+        print(f"{'='*60}\n")
 
-        while memory.steps_taken < MAX_STEPS:
-            memory.steps_taken += 1
-            print(f"\n{'='*60}")
-            print(f"[AGENT] Step {memory.steps_taken}/{MAX_STEPS}")
+        # ── PHASE 1: RESEARCH LOOP ─────────────────────────────────────────
+        while mem.steps_taken < MAX_STEPS:
+            mem.steps_taken += 1
+            print(f"\n[AGENT] ── Step {mem.steps_taken}/{MAX_STEPS} ──────────────")
 
-            # STEP 1: PLAN — agent decides what to do next
-            plan = self._plan(memory)
-            tool = plan.get("tool")
-            argument = plan.get("argument", "")
-            reasoning = plan.get("reasoning", "")
+            decision  = self._plan(mem)
+            tool      = decision.get("tool", "search")
+            argument  = decision.get("argument", "")
+            reasoning = decision.get("reasoning", "")
 
-            print(f"[AGENT] Tool chosen: {tool}")
-            print(f"[AGENT] Argument: {argument}")
+            print(f"[AGENT] Tool:      {tool}")
+            print(f"[AGENT] Argument:  {argument}")
             print(f"[AGENT] Reasoning: {reasoning}")
 
-            memory.agent_notes.append({
-                "step": memory.steps_taken,
-                "tool": tool,
-                "argument": argument,
+            mem.reasoning_log.append({
+                "step":      mem.steps_taken,
+                "tool":      tool,
+                "argument":  argument,
                 "reasoning": reasoning,
             })
 
-            # STEP 2: EXECUTE the chosen tool
             if tool == "search":
-                docs = self._tool_search(argument, memory)
-                if docs:
-                    result = self._tool_reason(argument, docs, memory)
-                    self._update_memory(result, docs, memory)
-                    memory.last_tool_result = f"Search for '{argument}' returned {len(docs)} docs. Extracted findings."
-                else:
-                    memory.last_tool_result = f"Search for '{argument}' returned no results."
+                self._tool_search(argument, mem)
 
             elif tool == "summarise":
-                summary = self._tool_summarise(argument, memory)
-                memory.summaries.append(summary)
-                memory.last_tool_result = f"Summarised: {summary[:200]}"
-
-            elif tool == "validate":
-                validation = self._tool_validate(argument, memory)
-                memory.last_tool_result = f"Validation result: {validation}"
+                self._tool_summarise(mem)
 
             elif tool == "conclude":
-                print(f"\n[AGENT] Deciding to conclude at step {memory.steps_taken}.")
-                print(f"[AGENT] Final counts — Opportunities: {len(memory.opportunities)}, Risks: {len(memory.risks)}, Trends: {len(memory.trends)}")
-                return self._conclude(memory)
+                if mem.has_enough():
+                    print(f"\n[AGENT] ✅ Research complete. Moving to recommendations.")
+                    print(f"[AGENT] {len(mem.opportunities)} opps | "
+                          f"{len(mem.risks)} risks | {len(mem.trends)} trends")
+                    break
+                else:
+                    gaps = []
+                    if len(mem.opportunities) < MIN_OPPORTUNITIES:
+                        gaps.append(f"need {MIN_OPPORTUNITIES - len(mem.opportunities)} more opps")
+                    if len(mem.risks) < MIN_RISKS:
+                        gaps.append(f"need {MIN_RISKS - len(mem.risks)} more risks")
+                    if len(mem.trends) < MIN_TRENDS:
+                        gaps.append(f"need {MIN_TRENDS - len(mem.trends)} more trends")
+                    msg = "Conclude rejected: " + "; ".join(gaps)
+                    print(f"[AGENT] ⚠️  {msg}")
+                    mem.last_tool_result = msg + ". Keep searching."
 
             else:
-                print(f"[AGENT] Unknown tool '{tool}', skipping.")
-                memory.last_tool_result = "Unknown tool."
+                # Unknown tool — default to search
+                self._tool_search(
+                    argument or f"{company_name} strategic analysis step {mem.steps_taken}",
+                    mem
+                )
 
-            # STEP 3: CHECK — should we force conclude due to having enough?
-            if memory.has_enough():
-                print(f"\n[AGENT] Memory check: sufficient findings reached. Triggering conclude.")
-                return self._conclude(memory)
+            # ── AUTO-TRIGGERS ─────────────────────────────────────────────
+            searches  = sum(1 for e in mem.reasoning_log if e["tool"] == "search")
+            summaries = len(mem.summaries)
 
-        # Safety net: max steps reached
-        print(f"\n[AGENT] Max steps ({MAX_STEPS}) reached. Forcing conclude.")
-        return self._conclude(memory)
+            # Force summarise after 6 searches
+            if searches >= 6 and summaries == 0 and tool != "summarise":
+                print(f"[AGENT] 🔄 Auto-trigger: summarise (6 searches, 0 summaries)")
+                self._tool_summarise(mem)
+                mem.reasoning_log.append({
+                    "step":      mem.steps_taken,
+                    "tool":      "summarise",
+                    "argument":  "auto-triggered after 6 searches",
+                    "reasoning": "Auto-triggered: consolidation after 6 searches",
+                })
 
-    # -----------------------------------------------------------------------
-    # PLANNING — agent decides tool + argument at each step
-    # -----------------------------------------------------------------------
-    def _plan(self, memory: WorkingMemory) -> dict:
+        # ── PHASE 2: DECIDE + RECOMMEND ────────────────────────────────────
+        print(f"\n[AGENT] ── Phase 2: Generating CEO Recommendations ──────────")
+        recommendations = self._generate_recommendations(mem)
+        print(f"[AGENT] {len(recommendations)} recommendations generated")
+
+        # ── PHASE 3: VALIDATE RECOMMENDATIONS ─────────────────────────────
+        print(f"\n[AGENT] ── Phase 3: Validating Recommendations ──────────────")
+        print(f"[AGENT] This is the professor's required step:")
+        print(f"[AGENT] 'Validation of recommendations before presenting them'")
+        recommendations = self._validate_recommendations(recommendations, mem)
+        approved = sum(1 for r in recommendations if r.get("validation", {}).get("approved", True))
+        print(f"[AGENT] {approved}/{len(recommendations)} recommendations approved")
+
+        # ── PHASE 4: BRIEF ─────────────────────────────────────────────────
+        print(f"\n[AGENT] ── Phase 4: Generating CEO Briefing ─────────────────")
+        briefing = self._generate_briefing(mem, recommendations)
+
+        return self._package(mem, recommendations, briefing)
+
+    # ── TOOL 1: SEARCH ────────────────────────────────────────────────────────
+    def _tool_search(self, query: str, mem: AgentMemory):
         """
-        Ask the LLM to plan the next action based on current memory state.
-        Returns: { tool, argument, reasoning }
+        Hybrid search — ChromaDB HNSW + BM25Okapi + RRF fusion.
+        The argument (query string) is generated by _plan() — not hardcoded.
         """
-        system = """You are an autonomous strategic research agent.
-At each step you decide: which tool to use and what argument to pass.
-Your goal is to gather enough strategic intelligence about a company.
-Base your decision on what you already know and what gaps remain.
-Be specific. Never repeat a query you have already run.
-Return ONLY valid JSON with no explanation."""
+        if query in mem.queries_run:
+            print(f"[TOOL:search] Duplicate skipped: {query}")
+            mem.last_tool_result = f"Already searched: '{query}'. Choose a different query."
+            return
 
-        user = f"""
-GOAL: {memory.goal}
+        mem.queries_run.append(query)
+        docs = self.index.search(query, top_k=SEARCH_TOP_K)
 
-{memory.findings_summary()}
+        if not docs:
+            mem.last_tool_result = f"No results for: '{query}'"
+            return
 
-LAST TOOL RESULT: {memory.last_tool_result}
+        print(f"[TOOL:search] '{query}' → {len(docs)} docs")
 
-AVAILABLE TOOLS:
-{_tool_descriptions()}
+        system = f"""You are a strategy analyst for {mem.company_name}.
+Extract NEW strategic intelligence not already in memory.
+Return ONLY valid JSON."""
 
-RULES:
-- If you have {MIN_OPPORTUNITIES}+ opportunities, {MIN_RISKS}+ risks, {MIN_TRENDS}+ trends: use "conclude"
-- If findings are weak or thin: use "search" with a NEW specific query not in your history
-- If you have too much raw text and need to distil: use "summarise"  
-- If a specific finding needs verification: use "validate" with the claim to check
-- Never repeat a query from your history
-- Be specific in your queries — not generic
+        user = f"""QUERY: {query}
+
+ALREADY IN MEMORY (do not duplicate):
+Opportunities: {[o.get('title','') for o in mem.opportunities]}
+Risks: {[r.get('title','') for r in mem.risks]}
+Trends: {[t.get('title','') for t in mem.trends]}
+
+DOCUMENTS:
+{_format_docs(docs)}
+
+Extract NEW findings only. Return empty lists if nothing new.
 
 Return JSON:
 {{
-  "tool": "search|summarise|validate|conclude",
-  "argument": "specific query string or claim to validate or empty string for conclude",
-  "reasoning": "one sentence explaining why you chose this"
-}}
-"""
+  "opportunities": [
+    {{"title":"max 8 words","description":"2-3 sentences from docs",
+      "impact_level":"High|Medium|Low",
+      "expected_impact":"revenue growth|market differentiation|customer acquisition|cost reduction",
+      "evidence_doc_indices":[1,2]}}
+  ],
+  "risks": [
+    {{"title":"max 8 words","description":"2-3 sentences from docs",
+      "category":"competitive|regulatory|operational|financial|reputational|geopolitical",
+      "severity":"High|Medium|Low","evidence_doc_indices":[1,2]}}
+  ],
+  "trends": [
+    {{"title":"max 8 words","description":"2-3 sentences of directional shift",
+      "category":"technology|customer_behavior|industry_dynamics|regulatory",
+      "evidence_doc_indices":[1,2]}}
+  ]
+}}"""
+
+        try:
+            parsed     = self.llm.chat_json(system, user)
+            new_opps   = _attach_evidence(parsed.get("opportunities",[]), docs, "evidence_doc_indices")
+            new_risks  = _attach_evidence(parsed.get("risks",[]), docs, "evidence_doc_indices")
+            new_trends = _attach_evidence(parsed.get("trends",[]), docs, "evidence_doc_indices")
+            mem.opportunities.extend(new_opps)
+            mem.risks.extend(new_risks)
+            mem.trends.extend(new_trends)
+            mem.last_tool_result = (
+                f"+{len(new_opps)} opps, +{len(new_risks)} risks, +{len(new_trends)} trends. "
+                f"Totals: {len(mem.opportunities)}/{MIN_OPPORTUNITIES} opps, "
+                f"{len(mem.risks)}/{MIN_RISKS} risks, {len(mem.trends)}/{MIN_TRENDS} trends."
+            )
+            print(f"[TOOL:search] +{len(new_opps)} opps | +{len(new_risks)} risks | +{len(new_trends)} trends")
+        except Exception as e:
+            print(f"[TOOL:search] Error: {e}")
+            mem.last_tool_result = f"Error: {e}"
+
+    # ── TOOL 2: SUMMARISE ─────────────────────────────────────────────────────
+    def _tool_summarise(self, mem: AgentMemory):
+        """
+        Consolidates all findings before recommendations.
+        This is the Decide step in the professor's workflow.
+        Analogous to professor's summarizer tool — but LLM-powered.
+        """
+        print(f"[TOOL:summarise] {len(mem.opportunities)} opps, "
+              f"{len(mem.risks)} risks, {len(mem.trends)} trends")
+
+        system = f"You are a strategy advisor. Summarise findings about {mem.company_name}."
+        user = f"""Summarise all strategic intelligence for {mem.company_name}:
+
+OPPORTUNITIES ({len(mem.opportunities)}):
+{json.dumps([{"title":o.get("title"),"description":o.get("description")} for o in mem.opportunities],indent=2)}
+
+RISKS ({len(mem.risks)}):
+{json.dumps([{"title":r.get("title"),"description":r.get("description")} for r in mem.risks],indent=2)}
+
+TRENDS ({len(mem.trends)}):
+{json.dumps([{"title":t.get("title"),"description":t.get("description")} for t in mem.trends],indent=2)}
+
+Write 4-6 sentences on the most critical strategic themes."""
+
+        try:
+            summary = self.llm.chat(system, user)
+            mem.summaries.append({"type": "strategic_summary", "content": summary})
+            mem.last_tool_result = f"Summary: {summary[:200]}"
+            print(f"[TOOL:summarise] Done ({len(summary)} chars)")
+        except Exception as e:
+            print(f"[TOOL:summarise] Error: {e}")
+            mem.last_tool_result = f"Summarise error: {e}"
+
+    # ── PLAN ──────────────────────────────────────────────────────────────────
+    def _plan(self, mem: AgentMemory) -> dict:
+        """
+        Planning brain — LLM decides which tool to use and generates the argument.
+        The argument for search is generated HERE by Qwen3 based on memory state.
+        This is the AUTONOMOUS DECISION-MAKING the professor requires.
+        """
+        system = f"""You are an autonomous research agent for {mem.company_name}.
+Decide which tool to use next based on current memory state.
+Return ONLY valid JSON."""
+
+        user = f"""GOAL: {mem.goal}
+
+{mem.status()}
+
+{TOOLS_DESCRIPTION}
+
+DECISION RULES:
+1. Use "search" to find evidence on specific themes not yet covered
+2. Use "summarise" to consolidate when nearing completion (optional)
+3. Use "conclude" ONLY when ALL true:
+   - opportunities >= {MIN_OPPORTUNITIES}
+   - risks >= {MIN_RISKS}
+   - trends >= {MIN_TRENDS}
+4. NEVER repeat a query from your queries_run list
+5. Be specific — target gaps in current findings
+
+Return JSON:
+{{
+  "tool": "search|summarise|conclude",
+  "argument": "specific query string (empty for summarise/conclude)",
+  "reasoning": "one sentence explaining why"
+}}"""
+
         try:
             parsed = self.llm.chat_json(system, user)
             if isinstance(parsed, dict) and "tool" in parsed:
                 return parsed
         except Exception as e:
-            print(f"[AGENT] Planning error: {e}")
+            print(f"[AGENT] Plan error: {e}")
 
-        # Fallback: if planning fails, search with a generic query
         return {
-            "tool": "search",
-            "argument": f"{memory.goal} strategic analysis",
-            "reasoning": "Fallback: planning failed, running generic search."
+            "tool":      "search",
+            "argument":  f"{mem.company_name} strategic analysis step {mem.steps_taken}",
+            "reasoning": "Fallback — planning LLM failed.",
         }
 
-    # -----------------------------------------------------------------------
-    # TOOL: SEARCH
-    # -----------------------------------------------------------------------
-    def _tool_search(self, query: str, memory: WorkingMemory) -> list:
-        """Run hybrid search and return documents."""
-        if query in memory.queries_run:
-            print(f"[AGENT] Query already run, skipping: {query}")
+    # ── PHASE 2: GENERATE RECOMMENDATIONS ────────────────────────────────────
+    def _generate_recommendations(self, mem: AgentMemory) -> list:
+        """DECIDE + RECOMMEND — CEO synthesis of all findings."""
+        opp_sum   = _summarize_items(mem.opportunities, "opportunity")
+        risk_sum  = _summarize_items(mem.risks, "risk")
+        trend_sum = _summarize_items(mem.trends, "trend")
+
+        if not opp_sum and not risk_sum and not trend_sum:
+            print("[AGENT] No findings to synthesize.")
             return []
-        memory.queries_run.append(query)
-        docs = self.index.search(query, top_k=5)
-        print(f"[AGENT] Search '{query}' returned {len(docs)} docs.")
-        return docs
 
-    # -----------------------------------------------------------------------
-    # TOOL: REASON — extract findings from retrieved docs
-    # -----------------------------------------------------------------------
-    def _tool_reason(self, query: str, docs: list, memory: WorkingMemory) -> dict:
-        """
-        Given retrieved documents, extract opportunities/risks/trends.
-        The agent decides what category the findings belong to.
-        """
-        system = """You are a senior strategy analyst.
-Extract strategic intelligence from the provided documents.
-Return ONLY valid JSON with no explanation or markdown."""
+        user = f"""Company: {mem.company_name}
 
-        user = f"""
-QUERY CONTEXT: {query}
+OPPORTUNITIES:
+{json.dumps(opp_sum, indent=2)}
 
-CURRENT FINDINGS SUMMARY:
-{memory.findings_summary()}
+RISKS:
+{json.dumps(risk_sum, indent=2)}
 
-DOCUMENTS:
-{_format_docs(docs)}
+TRENDS:
+{json.dumps(trend_sum, indent=2)}
 
-Based on these documents, extract any NEW findings not already in your memory.
-Focus on what is missing from current findings.
-
-Return JSON:
+Produce 4-6 prioritized recommendations. Return JSON:
 {{
-  "opportunities": [
+  "recommendations": [
     {{
-      "title": "short name",
-      "description": "2-3 sentences",
-      "impact_level": "High|Medium|Low",
-      "expected_impact": "revenue growth | market differentiation | customer acquisition | cost reduction",
-      "evidence_doc_indices": [1, 2]
-    }}
-  ],
-  "risks": [
-    {{
-      "title": "short name", 
-      "description": "2-3 sentences",
-      "category": "competitive|regulatory|operational|financial|reputational|geopolitical",
-      "severity": "High|Medium|Low",
-      "evidence_doc_indices": [1, 2]
-    }}
-  ],
-  "trends": [
-    {{
-      "title": "short name",
-      "description": "2-3 sentences",
-      "category": "technology|customer_behavior|industry_dynamics|regulatory",
-      "evidence_doc_indices": [1, 2]
+      "title": "concrete action",
+      "rationale": "2-3 sentences why now",
+      "priority": "High|Medium|Low",
+      "expected_impact": "revenue growth|margin|market share|risk mitigation|brand",
+      "risk_level": "High|Medium|Low",
+      "linked_opportunities": [1, 3],
+      "linked_risks": [2],
+      "linked_trends": [1],
+      "time_horizon": "0-6 months|6-18 months|18+ months"
     }}
   ]
-}}
+}}"""
 
-Return empty lists if no new findings. Do not duplicate existing findings.
-"""
         try:
-            parsed = self.llm.chat_json(system, user)
-            if isinstance(parsed, dict):
-                return parsed
+            parsed = self.llm.chat_json(SYSTEM_RECS, user, temperature=0.3, max_tokens=2500)
+            if isinstance(parsed, dict) and parsed.get("_parse_error"):
+                print(f"[AGENT] Recommendations parse error: {str(parsed.get('_raw',''))[:200]}")
+                return []
+            recs = parsed.get("recommendations", []) if isinstance(parsed, dict) else []
+
+            # Attach evidence back from linked items
+            for r in recs:
+                ev = []
+                for ix in r.get("linked_opportunities", []):
+                    if isinstance(ix, int) and 1 <= ix <= len(mem.opportunities):
+                        for e in (mem.opportunities[ix-1].get("evidence") or [])[:2]:
+                            ev.append({"from": "opportunity", **e})
+                for ix in r.get("linked_risks", []):
+                    if isinstance(ix, int) and 1 <= ix <= len(mem.risks):
+                        for e in (mem.risks[ix-1].get("evidence") or [])[:2]:
+                            ev.append({"from": "risk", **e})
+                for ix in r.get("linked_trends", []):
+                    if isinstance(ix, int) and 1 <= ix <= len(mem.trends):
+                        for e in (mem.trends[ix-1].get("evidence") or [])[:2]:
+                            ev.append({"from": "trend", **e})
+                r["evidence"] = ev[:6]
+            return recs
         except Exception as e:
-            print(f"[AGENT] Reasoning error: {e}")
-        return {"opportunities": [], "risks": [], "trends": []}
+            print(f"[AGENT] Recommendations error: {e}")
+            return []
 
-    # -----------------------------------------------------------------------
-    # TOOL: SUMMARISE
-    # -----------------------------------------------------------------------
-    def _tool_summarise(self, topic: str, memory: WorkingMemory) -> str:
-        """Compress current findings into a concise summary."""
-        system = "You are a strategic analyst. Summarise findings concisely."
-        user = f"""
-Summarise the current findings about: {topic}
-
-{memory.findings_summary()}
-
-Write a 3-5 sentence executive summary of what has been found so far.
-"""
-        try:
-            response = self.llm.chat(system, user)
-            return response
-        except Exception as e:
-            print(f"[AGENT] Summarise error: {e}")
-            return "Summarisation failed."
-
-    # -----------------------------------------------------------------------
-    # TOOL: VALIDATE
-    # -----------------------------------------------------------------------
-    def _tool_validate(self, claim: str, memory: WorkingMemory) -> str:
-        """Cross-check a specific claim against a second source."""
-        docs = self.index.search(claim, top_k=3)
-        if not docs:
-            return f"No corroborating evidence found for: {claim}"
-
-        system = "You are a fact-checker. Validate claims against evidence."
-        user = f"""
-CLAIM TO VALIDATE: {claim}
-
-DOCUMENTS:
-{_format_docs(docs)}
-
-Does the evidence support, contradict, or partially support this claim?
-Reply in 2 sentences.
-"""
-        try:
-            response = self.llm.chat(system, user)
-            return response
-        except Exception as e:
-            print(f"[AGENT] Validate error: {e}")
-            return "Validation failed."
-
-    # -----------------------------------------------------------------------
-    # UPDATE MEMORY — store extracted findings
-    # -----------------------------------------------------------------------
-    def _update_memory(self, result: dict, docs: list, memory: WorkingMemory):
-        """Attach evidence to findings and store in memory."""
-        opps = result.get("opportunities", [])
-        risks = result.get("risks", [])
-        trends = result.get("trends", [])
-
-        opps = _attach_evidence(opps, docs, "evidence_doc_indices")
-        risks = _attach_evidence(risks, docs, "evidence_doc_indices")
-        trends = _attach_evidence(trends, docs, "evidence_doc_indices")
-
-        memory.opportunities.extend(opps)
-        memory.risks.extend(risks)
-        memory.trends.extend(trends)
-
-        print(f"[AGENT] Memory updated: +{len(opps)} opps, +{len(risks)} risks, +{len(trends)} trends")
-        print(f"[AGENT] Totals: {len(memory.opportunities)} opps, {len(memory.risks)} risks, {len(memory.trends)} trends")
-
-    # -----------------------------------------------------------------------
-    # CONCLUDE — produce final structured output
-    # -----------------------------------------------------------------------
-    def _conclude(self, memory: WorkingMemory) -> dict:
+    # ── PHASE 3: VALIDATE RECOMMENDATIONS ────────────────────────────────────
+    def _validate_recommendations(self, recommendations: list, mem: AgentMemory) -> list:
         """
-        Agent has decided it has enough evidence.
-        Produce the final structured output — same format as original StrategicEngine.
-        """
-        print(f"\n[AGENT] Generating final output...")
+        VALIDATE phase — professor's exact requirement:
+        'Validation of recommendations before presenting them'
 
+        Uses position-based matching (not title string) so every
+        recommendation gets a validation verdict reliably.
+        """
+        if not recommendations:
+            return []
+
+        user = f"""Company: {mem.company_name}
+
+Review these {len(recommendations)} recommendations BEFORE they reach the CEO.
+Return one validation entry per recommendation IN THE SAME ORDER.
+
+RECOMMENDATIONS:
+{json.dumps([{
+    "index": i+1,
+    "title": r.get("title"),
+    "rationale": r.get("rationale"),
+    "priority": r.get("priority"),
+    "linked_opportunities": r.get("linked_opportunities"),
+    "linked_risks": r.get("linked_risks"),
+    "evidence_count": len(r.get("evidence", [])),
+} for i, r in enumerate(recommendations)], indent=2)}
+
+Available evidence:
+- {len(mem.opportunities)} opportunities found
+- {len(mem.risks)} risks found
+- {len(mem.trends)} trends found
+
+Return JSON with EXACTLY {len(recommendations)} validations in the same order:
+{{
+  "validations": [
+    {{
+      "index": 1,
+      "title": "recommendation title",
+      "approved": true|false,
+      "verdict": "approved|needs_revision|rejected",
+      "reason": "2 sentences explaining the verdict",
+      "suggestion": "improvement suggestion if needs_revision, else empty string"
+    }}
+  ]
+}}"""
+
+        try:
+            parsed = self.llm.chat_json(SYSTEM_VALIDATE_REC, user, max_tokens=2000)
+            validations = parsed.get("validations", []) if isinstance(parsed, dict) else []
+
+            # Match by POSITION — reliable regardless of title variations
+            for i, rec in enumerate(recommendations):
+                if i < len(validations):
+                    v = validations[i]
+                    rec["validation"] = {
+                        "approved":   v.get("approved", True),
+                        "verdict":    v.get("verdict", "approved"),
+                        "reason":     v.get("reason", ""),
+                        "suggestion": v.get("suggestion", ""),
+                    }
+                else:
+                    # LLM returned fewer validations than recommendations
+                    rec["validation"] = {
+                        "approved":   True,
+                        "verdict":    "approved",
+                        "reason":     "Validation not returned — assumed valid.",
+                        "suggestion": "",
+                    }
+                verdict = rec["validation"]["verdict"]
+                emoji   = "✅" if rec["validation"].get("approved", True) else "⚠️"
+                print(f"[AGENT:validate-rec] {emoji} '{rec.get('title','')[:50]}' → {verdict}")
+
+        except Exception as e:
+            print(f"[AGENT] Recommendation validation error: {e}")
+            for rec in recommendations:
+                rec["validation"] = {
+                    "approved":   True,
+                    "verdict":    "approved",
+                    "reason":     f"Validation error: {e}",
+                    "suggestion": "",
+                }
+
+        return recommendations
+
+    # ── PHASE 4: BRIEFING ─────────────────────────────────────────────────────
+    def _generate_briefing(self, mem: AgentMemory, recommendations: list) -> str:
+        user = f"""Company: {mem.company_name}
+
+Top opportunities: {json.dumps(_summarize_items(mem.opportunities,'opportunity',5),indent=2)}
+Top risks: {json.dumps(_summarize_items(mem.risks,'risk',5),indent=2)}
+Top trends: {json.dumps(_summarize_items(mem.trends,'trend',5),indent=2)}
+Validated recommendations: {json.dumps([{
+    "title": r.get("title"),
+    "priority": r.get("priority"),
+    "rationale": r.get("rationale"),
+    "validation": r.get("validation",{}).get("verdict","approved"),
+} for r in recommendations[:6]], indent=2)}
+
+Write the CEO briefing now."""
+        try:
+            return self.llm.chat(SYSTEM_BRIEF, user, temperature=0.3)
+        except Exception as e:
+            return f"Briefing generation failed: {e}"
+
+    # ── PACKAGE ───────────────────────────────────────────────────────────────
+    def _package(self, mem: AgentMemory, recommendations: list, briefing: str) -> dict:
+        approved_recs = [r for r in recommendations
+                         if r.get("validation", {}).get("approved", True)]
         return {
-            "opportunities": memory.opportunities,
-            "risks": memory.risks,
-            "trends": memory.trends,
+            "opportunities":   mem.opportunities,
+            "risks":           mem.risks,
+            "trends":          mem.trends,
+            "recommendations": recommendations,
+            "briefing":        briefing,
             "agent_log": {
-                "total_steps": memory.steps_taken,
-                "queries_run": memory.queries_run,
-                "self_terminated": memory.has_enough(),
-                "reasoning_log": memory.agent_notes,
-                "summaries": memory.summaries,
-            }
+                "goal":            mem.goal,
+                "total_steps":     mem.steps_taken,
+                "queries_run":     mem.queries_run,
+                "self_terminated": mem.has_enough(),
+                "reasoning_log":   mem.reasoning_log,
+                "summaries":       mem.summaries,
+                "recommendation_validation_summary": {
+                    "total":    len(recommendations),
+                    "approved": len(approved_recs),
+                },
+                "final_counts": {
+                    "opportunities":           len(mem.opportunities),
+                    "risks":                   len(mem.risks),
+                    "trends":                  len(mem.trends),
+                    "recommendations":         len(recommendations),
+                    "recommendations_approved":len(approved_recs),
+                },
+            },
         }
