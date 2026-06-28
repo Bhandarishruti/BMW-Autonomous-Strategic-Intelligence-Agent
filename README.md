@@ -1,9 +1,9 @@
 # BMW Strategic Intelligence Agent
 
-> NLP Final Project — Autonomous AI CEO Strategic Intelligence Agent  
+> NLP Final Project — Autonomous AI CEO Strategic Intelligence Agent
 > Target company: **BMW Group**
 
-An AI-powered **Autonomous Strategic Intelligence Agent** that continuously collects live information about BMW Group from **6 independent public sources**, autonomously plans its own research queries, analyzes opportunities, risks, and trends, and generates evidence-based CEO-level strategic recommendations.
+An AI-powered **Autonomous Strategic Intelligence Agent** that continuously collects live information about BMW Group from **6 independent public sources**, autonomously plans its own research queries, analyzes opportunities, risks, and trends, validates recommendations, and generates evidence-based CEO-level strategic output.
 
 > **The goal is not information retrieval — it is autonomous strategic decision-making with supporting evidence.**
 
@@ -40,27 +40,21 @@ An AI-powered **Autonomous Strategic Intelligence Agent** that continuously coll
                      ▼                                         ▼
      ┌───────────────────────────────┐       ┌───────────────────────────────┐
      │  AUTONOMOUS STRATEGIC AGENT   │       │  SENTIMENT ANALYSIS           │
-     │  Dynamic planning loop        │       │  FinBERT  → news/finance      │
-     │  4 tools: search/summarise/   │       │  VADER    → community text    │
-     │  validate/conclude            │       │                               │
-     │  Working memory across steps  │       │                               │
-     │  Self-terminating when done   │       │                               │
+     │  (autonomous_agent.py)        │       │  FinBERT  → news/finance      │
+     │                               │       │  VADER    → community text    │
+     │  Phase 1: Research loop       │       │  (sentiment.py)               │
+     │    Plan → Search → Reason     │       │                               │
+     │    → Update Memory → Decide   │       │                               │
+     │  Phase 2: Recommendations     │       │                               │
+     │  Phase 3: Validate recs       │       │                               │
+     │  Phase 4: CEO briefing        │       │                               │
      └──────────────┬────────────────┘       └───────────────────────────────┘
                     │
                     ▼
      ┌───────────────────────────────┐
-     │  AI CEO AGENT                 │
-     │  Cross-cutting synthesis      │
-     │  4-6 prioritized recs         │
-     │  Linked evidence + briefing   │
-     └──────────────┬────────────────┘
-                    │
-                    ▼
-     ┌───────────────────────────────┐
      │  STREAMLIT DASHBOARD          │
-     │  BMW-themed professional UI   │
-     │  7 sections + live RAG Q&A    │
-     │  Live refresh sidebar         │
+     │  7 sections + Agent Trace     │
+     │  + Live RAG Q&A               │
      └───────────────────────────────┘
 ```
 
@@ -75,23 +69,21 @@ An AI-powered **Autonomous Strategic Intelligence Agent** that continuously coll
                               [bge-small embed] → [ChromaDB HNSW]
                               [tokenize]        → [BM25 pickle]
                                                 │
-                                                ▼
-                                  Hybrid Search (RRF fusion)
-                                  ┌─────────────┴──────────────┐
-                                  ▼                            ▼
-                    Autonomous Strategic Agent          Sentiment Analysis
-                    PLAN → SEARCH → REASON →           (FinBERT + VADER)
-                    UPDATE MEMORY → DECIDE →
-                    (loop or CONCLUDE)
-                                  │                            │
-                                  ▼                            │
-                          CEO Agent (LLM synthesis)            │
-                                  │                            │
-                                  ▼                            ▼
-                    data/processed/intelligence_report.json + sentiment.json
-                                  │
-                                  ▼
-                         Streamlit dashboard.py
+                    ┌───────────────────────────┴───────────────────────────┐
+                    ▼                                                       ▼
+       Autonomous Strategic Agent                                 Sentiment Analysis
+       Phase 1: PLAN → SEARCH → REASON                          (FinBERT + VADER)
+              → UPDATE MEMORY → DECIDE                                      │
+              → (loop until has_enough())                                   │
+       Phase 2: CEO Recommendations                                         │
+       Phase 3: Validate recommendations                                    │
+       Phase 4: CEO briefing                                                │
+                    │                                                       │
+                    ▼                                                       ▼
+          data/processed/intelligence_report.json            sentiment.json
+                    │
+                    ▼
+             Streamlit dashboard.py
 ```
 
 ---
@@ -100,16 +92,17 @@ An AI-powered **Autonomous Strategic Intelligence Agent** that continuously coll
 
 | Layer | Choice | Why |
 |---|---|---|
-| LLM | **Qwen3 8B** via Ollama | Open-weights, strong reasoning, JSON-friendly, free |
+| LLM | **Qwen3 8B** via Ollama | Open-weights, strong reasoning, JSON-friendly, free — on the brief's recommended list |
 | LLM serving | **Ollama** (OpenAI-compatible API) | One-binary install, quantization handled, backend-swappable |
 | Speed | **`/no_think` flag** | Disables Qwen3 chain-of-thought → 60s→10s per call |
-| Embeddings | **BAAI/bge-small-en-v1.5** | Top MTEB at 384 dims, fast on CPU |
+| Embeddings | **BAAI/bge-small-en-v1.5** | Top MTEB at 384 dims, fast on CPU — on the brief's recommended list |
 | Vector DB | **ChromaDB** (persistent) | Metadata filtering, single-file, no server needed |
 | Sparse retrieval | **rank_bm25 (BM25Okapi)** | Exact-match for "Neue Klasse", "iX", "BMW.DE" |
 | Fusion | **Reciprocal Rank Fusion** | Parameter-light, no score calibration between BM25+dense |
-| Sentiment | **FinBERT + VADER** | FinBERT for financial news, VADER for community text |
+| Sentiment (news) | **FinBERT** (ProsusAI/finbert) | BERT fine-tuned on financial corpora — understands domain language |
+| Sentiment (community) | **VADER** | Rule-based, handles slang and informal writing — right tool for HackerNews |
 | Scraping | requests + BeautifulSoup + feedparser + yfinance | Standard, free, no auth |
-| Dashboard | **Streamlit + Plotly** | BMW-themed professional UI, live refresh built-in |
+| Dashboard | **Streamlit + Plotly** | Professional UI, live refresh built-in |
 
 ---
 
@@ -117,145 +110,195 @@ An AI-powered **Autonomous Strategic Intelligence Agent** that continuously coll
 
 | # | Source | Type | What it provides | Approx docs |
 |---|---|---|---|---|
-| 1 | BMW Group PressClub | Company | Official press releases, product launches | 20-40 |
-| 2 | RSS Feeds | News | Reuters, Electrek, InsideEVs, AutoNews, Google News, Bing News | 30-50 |
-| 3 | Wikipedia | Research | BMW, competitors (BYD/Tesla/Mercedes), EV industry, Neue Klasse | 30-50 |
-| 4 | Yahoo Finance | Financial | Financial news for BMW.DE ticker | 10-25 |
-| 5 | NewsAPI | News | 500+ outlets aggregated: AP, Handelsblatt, FT, etc. | 40-50 |
-| 6 | HackerNews | Community | Tech community **public sentiment** on BMW EV/software strategy | 20-30 |
+| 1 | BMW Group PressClub | Company | Official press releases, product launches, corporate announcements | 20–40 |
+| 2 | RSS Feeds (9 feeds) | News | Reuters, Electrek, InsideEVs, AutoNews, MotorTrend, Car and Driver, TechCrunch, Google News, Bing News | 30–50 |
+| 3 | Wikipedia (12 topics) | Research | BMW, competitors (BYD/Tesla/Mercedes), EV industry, Neue Klasse, autonomous driving | 30–50 |
+| 4 | Yahoo Finance | Financial | Financial news for BMW.DE ticker | 10–25 |
+| 5 | NewsAPI | News | 500+ outlets aggregated: AP, Handelsblatt, FT, Reuters, etc. | 40–50 |
+| 6 | HackerNews | Community | Tech community **public sentiment** on BMW EV and software strategy — free, no auth | 20–30 |
 
-**Total: 150-245 documents per run** — well above the 100-document minimum.
+**Total: 150–245 documents per run** — well above the 100-document minimum requirement.
 
 ---
 
 ## 5. Autonomous Agent Design
 
-### 5.1 Agent Loop
+The core of the system is a fully autonomous 4-phase engine in `autonomous_agent.py`. Unlike a fixed pipeline with hardcoded queries, the agent decides at every step what to do next based on what it already knows.
 
-The core of the system is a fully autonomous planning loop. Unlike a fixed pipeline, the agent decides at every step what to do next based on what it already knows:
+### 5.1 Full Workflow
+
+```
+Goal → Plan → Retrieve → Analyze → Decide → Recommend → Validate
+```
+
+### 5.2 Phase 1: Research Loop
 
 ```
 START with goal only
       ↓
-PLAN: LLM decides which tool to use and what query to run
+PLAN: Qwen3 decides which tool to use and writes the query
       ↓
-EXECUTE: run chosen tool (search / summarise / validate / conclude)
+EXECUTE: run chosen tool (search / summarise / conclude)
       ↓
-REASON: extract findings from tool output
+REASON: Qwen3 reads retrieved docs → extracts findings as JSON
       ↓
-UPDATE MEMORY: store findings + mark query as done
+UPDATE MEMORY: store findings, mark query as done
       ↓
-DECIDE: do I have enough?
-      → NO: back to PLAN with updated memory
-      → YES: CONCLUDE and produce final output
+DECIDE: has_enough()? → NO: back to PLAN / YES: break to Phase 2
 ```
 
-### 5.2 Four Agent Tools
+### 5.3 Phase 2: CEO Recommendations
 
-| Tool | What it does |
-|---|---|
-| `search` | Runs a hybrid search query and retrieves top-5 documents |
-| `summarise` | Compresses current findings into a concise executive summary |
-| `validate` | Cross-checks a specific finding against a second source |
-| `conclude` | Agent signals it has enough evidence and produces final output |
+After the research loop concludes, all findings are sent to Qwen3 in one call — cross-cutting synthesis that can identify when a single recommendation addresses both an opportunity and a risk simultaneously.
 
-### 5.3 Working Memory
+### 5.4 Phase 3: Recommendation Validation
 
-The agent maintains a `WorkingMemory` object across all steps containing:
-- All opportunities, risks, and trends found so far
+Every recommendation is reviewed by a second LLM call **before the CEO sees it**. Checks:
+1. Is it grounded in real evidence?
+2. Is it specific and actionable?
+3. Does it address the linked opportunity or risk?
+4. Is the priority justified?
+
+Each recommendation receives a verdict: `approved`, `needs_revision`, or `rejected`, shown in the dashboard with colour-coded badges.
+
+### 5.5 Phase 4: CEO Briefing
+
+Executive summary generated from validated recommendations only. Three sections: What happened / Why it matters / What should management do next.
+
+### 5.6 Agent Tools (Research Phase)
+
+| Tool | What it does | Type |
+|---|---|---|
+| `search` | Hybrid BM25 + ChromaDB retrieval → Qwen3 extracts findings | Non-LLM retrieval + LLM reasoning |
+| `summarise` | Compresses all current findings into executive summary | LLM |
+| `conclude` | Agent signals sufficient evidence → triggers Phase 2 | Logic gate |
+
+### 5.7 Working Memory
+
+`AgentMemory` dataclass carries ALL state between steps:
+- Opportunities, risks, and trends found so far
 - All queries already run (prevents repetition)
-- A running `findings_summary()` injected into every LLM planning call
-- A full `reasoning_log` of every decision made (saved to `agent_log.json`)
+- `status()` snapshot injected into every planning call
+- Full `reasoning_log` of every decision made
 
-### 5.4 Self-Termination
+### 5.8 Self-Termination
 
-The agent self-terminates when it judges it has sufficient evidence:
-- Minimum 3 opportunities
-- Minimum 3 risks
-- Minimum 2 trends
+The agent terminates when it has sufficient evidence:
 
-`MAX_STEPS = 12` acts as a safety net only — the agent typically concludes before reaching it.
+```python
+def has_enough(self) -> bool:
+    return (
+        len(self.opportunities) >= 3
+        and len(self.risks)     >= 3
+        and len(self.trends)    >= 2
+    )
+```
 
-### 5.5 Agent Log
-
-Every run produces `data/processed/agent_log.json` containing:
-- Total steps taken
-- Every query the agent chose to run
-- The tool and reasoning behind each decision
-- Whether the agent self-terminated or hit the safety limit
+`MAX_STEPS = 20` acts as a safety net only — the agent typically concludes before reaching it.
 
 ---
 
-## 6. Design Decisions
+## 6. Key Design Decisions
 
-### 6.1 Why hybrid retrieval (BM25 + dense)?
-Dense embeddings blur exact product names ("i7" vs "i4", "BMW.DE"). BM25 catches exact matches. RRF combines both without score calibration. Formula: `score(d) = Σ 1/(k + rank(d))` where k=60.
+### 6.1 Why autonomous agent instead of fixed queries?
+Fixed queries always run regardless of what was already found. The autonomous agent dynamically decides what to search for based on gaps in working memory. No hardcoded query lists — every query is generated by Qwen3 reading the current memory state.
 
-### 6.2 Why an autonomous agent instead of fixed queries?
-Fixed queries (e.g. hardcoded "BMW China BYD competition") are brittle — they always run regardless of what has already been found. The autonomous agent dynamically decides what to search for next based on gaps in its current findings. This produces more complete and non-redundant intelligence.
+### 6.2 Why hybrid retrieval (BM25 + dense)?
+Dense embeddings blur exact product names ("i7" vs "i4", "BMW.DE"). BM25 catches exact matches. RRF combines both without score calibration. Formula: `score(d) = Σ 1/(k + rank(d))` where k=60 from Cormack et al. 2009.
 
 ### 6.3 Why RAG per query rather than full corpus to LLM?
-Qwen3 8B can't hold 200 documents in context. Each agent search retrieves the 5 most relevant docs per query. Each LLM call is focused, fast, and grounded in real documents — not hallucinated from training data.
+Qwen3 8B cannot hold 200+ documents in context. Each agent search retrieves the top 5 most relevant documents. Each LLM call is focused, fast (~10s), and grounded in real documents — not hallucinated from training data.
 
-### 6.4 Why Wikipedia as a source?
-Provides background knowledge on BMW products, competitors, and industry. Enriches the index so queries like "what is Neue Klasse" have grounding context. MediaWiki API is free, no credentials needed.
+### 6.4 Why validation at recommendation level only?
+The professor's requirement is "Validation of recommendations before presenting them" — not validation of intermediate findings. Recommendation validation in Phase 3 directly satisfies this requirement: a second LLM call critically reviews each recommendation before the CEO sees it.
 
-### 6.5 Why HackerNews for public sentiment?
-Reddit's API requires paid access and blocks public JSON. HackerNews Algolia API is completely free, no auth, no rate limits. Tech community opinions on BMW's software strategy and EV roadmap qualify as public/community sentiment.
+### 6.5 Why deterministic confidence scoring?
+LLM-reported confidence is noisy across runs. Deterministic formula: `0.5×(doc_count/6) + 0.3×(source_diversity/6) + 0.2×(RRF_strength)`. Score uses RRF scores (higher = better match) — NOT raw ChromaDB L2 distances. Same inputs always produce the same score.
 
-### 6.6 Why deterministic confidence scoring?
-LLM-reported confidence is noisy across runs. Score = `0.5×(doc_count/6) + 0.3×(source_diversity/6) + 0.2×(retrieval_strength)`. Same inputs → same score. Reproducible and examinable.
+### 6.6 Why FinBERT for news + VADER for HackerNews?
+FinBERT (ProsusAI/finbert) is BERT fine-tuned on financial corpora — it knows "miss earnings" is negative. VADER handles slang, capitalisation, and informal writing (HackerNews posts). Right tool per domain. Both run in Step 3 before the agent starts — separate from the agent pipeline.
 
-### 6.7 Why FinBERT for news + VADER for community text?
-FinBERT (ProsusAI/finbert) is fine-tuned on financial corpora — it knows "miss earnings" is negative. VADER handles slang, capitalization, and informal writing well. Right tool per domain.
+### 6.7 Why ChromaDB over FAISS?
+FAISS lacks metadata filtering. ChromaDB supports `where={"source": "newsapi"}` filtering needed for dashboard tabs. At 200–300 docs, HNSW is more than fast enough. FAISS's speed advantage only matters at millions of documents.
 
-### 6.8 Why ChromaDB over FAISS?
-FAISS lacks metadata filtering. ChromaDB supports `where={"source": "newsapi"}` filtering needed for dashboard tabs. At 200 docs, HNSW is more than fast enough.
+### 6.8 Why HackerNews for public sentiment?
+Reddit's API now requires paid access and blocks public JSON. HackerNews uses the Algolia API — completely free, no authentication, no rate limits. The tech community on HackerNews actively discusses BMW's software-defined vehicle strategy.
 
 ### 6.9 Why `/no_think` on Qwen3?
-Qwen3 8B chain-of-thought reasoning takes ~60s/call. For structured JSON extraction tasks it adds no quality benefit. `/no_think` in the system prompt cuts each call to ~10s, reducing full pipeline time significantly.
+Qwen3 8B chain-of-thought reasoning takes ~60s per call. For structured JSON extraction tasks it adds no quality benefit. Appending `/no_think` to the system prompt cuts each call to ~10s. For non-Qwen models this token is silently ignored.
 
-### 6.10 Why self-termination over fixed step count?
-A fixed step count runs the same number of queries every time regardless of what was found. Self-termination means the agent stops as soon as it has sufficient evidence — no wasted LLM calls, no redundant findings.
-
----
-
-## 7. AI Pipeline (per run)
-
-1. **Collect** — 6 collectors: PressClub, RSS (9 feeds), Wikipedia (12 topics), Yahoo Finance, NewsAPI, HackerNews
-2. **Deduplicate** — SHA-256 on normalized text + title-prefix near-dup check
-3. **Embed** — `bge-small-en-v1.5`, L2-normalized, batch_size=32
-4. **Index** — ChromaDB upsert (cosine HNSW); BM25Okapi rebuilt over full corpus
-5. **Sentiment** — FinBERT for news/finance/wikipedia/newsapi; VADER for hackernews
-6. **Autonomous agent loop** — dynamically planned steps:
-   - PLAN: LLM chooses tool + query based on working memory
-   - SEARCH: hybrid retrieve top-5 docs
-   - REASON: Qwen3 8B JSON extraction → confidence scoring → evidence attachment
-   - UPDATE MEMORY: store findings, log reasoning
-   - DECIDE: self-terminate or continue
-7. **CEO synthesis** — single LLM call → 4-6 prioritized recommendations with cross-links
-8. **Briefing** — second LLM call → executive summary (What happened / Why it matters / What next)
-9. **Persist** — `data/processed/intelligence_report.json` + `sentiment.json` + `agent_log.json`
-10. **Serve** — `python -m streamlit run dashboard.py`
+### 6.10 Why merge CEO agent into autonomous_agent.py?
+The professor's workflow is Goal → Plan → Retrieve → Analyze → Decide → Recommend → Validate. Having everything in one engine makes the complete workflow visible and traceable. Recommendation validation (Phase 3) is architecturally co-located with the research that produced the findings.
 
 ---
 
-## 8. Dashboard Sections
+## 7. LLM Client Design
+
+`llm_client.py` is the single communication bridge between all Python code and Qwen3 running in Ollama.
+
+```python
+# Every LLM call in the project goes through one of these:
+llm.chat(system, user)           # free prose — briefing, summaries
+llm.chat_json(system, user)      # structured JSON — planning, extraction, validation
+```
+
+Key features:
+- **OpenAI-compatible endpoint** — points at `localhost:11434/v1` (Ollama). Swapping to vLLM or LM Studio is a one-line `base_url` change.
+- **`/no_think` flag** — appended to every system prompt, disables Qwen3 chain-of-thought.
+- **Robust JSON extraction** — `_extract_json()` strips markdown fences, tries direct parse, then searches for largest balanced `{}` block. Handles all noisy LLM outputs.
+- **Per-call `max_tokens` override** — recommendation generation uses `max_tokens=2500` (largest prompt in the pipeline).
+- **`httpx.Client()` explicit** — avoids the `proxies` kwarg conflict between newer OpenAI SDK versions and older httpx versions.
+
+---
+
+## 8. Sentiment Analysis Design
+
+`sentiment.py` runs as a dedicated pipeline step (Step 3) before the agent starts — separate from the agent, not a tool.
+
+| Source type | Model | Why |
+|---|---|---|
+| RSS, Yahoo Finance, PressClub, NewsAPI, Wikipedia | **FinBERT** | Fine-tuned on financial corpora — understands domain language |
+| HackerNews | **VADER** | Rule-based — handles informal writing, capitalisation, sarcasm |
+
+FinBERT outputs positive/negative/neutral with probability scores. VADER outputs a compound score in [-1, 1] thresholded at ±0.05. Both are faster and more reproducible than calling Qwen3 per document.
+
+---
+
+## 9. AI Pipeline (per run)
+
+```
+Step 1: Collect    — 6 collectors in sequence; SHA-256 deduplication
+Step 2: Index      — bge-small-en-v1.5 embeddings → ChromaDB HNSW; BM25Okapi rebuilt
+Step 3: Sentiment  — FinBERT for news/finance; VADER for HackerNews → sentiment.json
+Step 4: LLM init   — LLMClient connects to Ollama (Qwen3 8B)
+Step 5: Agent run  — 4 phases:
+  Phase 1: Research loop (search + summarise + conclude)
+  Phase 2: CEO recommendations (cross-cutting synthesis)
+  Phase 3: Recommendation validation (before CEO sees them)
+  Phase 4: CEO briefing
+  → intelligence_report.json + agent_log.json
+```
+
+---
+
+## 10. Dashboard Sections
 
 | Section | What it shows |
 |---|---|
-| 1. Company Overview | Metrics + source breakdown bar chart |
-| 2. Market Intelligence | 8 tabs: News · NewsAPI · PressClub · Wikipedia · **Competitors** · **Public Sentiment** · **Trends** · Source Mix |
+| 1. Company Overview | Company metrics + source breakdown bar chart |
+| 🤖 Agent Reasoning Trace | Steps taken · Queries run · Self-terminated · Recs generated · Recs approved · Step-by-step decisions · Autonomously chosen queries · Agent summaries |
+| 2. Market Intelligence | 7 tabs: News · NewsAPI · BMW PressClub · Wikipedia · Competitors · Public Sentiment (HackerNews) · Source Mix |
 | 3. Opportunity Monitor | Title · impact level · confidence · description · evidence with URLs |
 | 4. Risk Monitor | Title · severity · category · confidence · evidence with URLs |
-| 5. Sentiment Analysis | **News sentiment (FinBERT)** + **Public sentiment (HackerNews/VADER)** + trend line + per-source bar |
-| 6. Strategic Recommendations | Priority · risk level · horizon · rationale · expected impact · evidence |
+| 4b. Trend Monitor | Title · category · confidence · description · evidence with URLs |
+| 5. Sentiment Analysis | News sentiment pie (FinBERT) + Public sentiment pie (HackerNews/VADER) + weekly trend line + per-source bar |
+| 6. Strategic Recommendations | Priority · risk level · horizon · rationale · expected impact · **validation verdict badge** (✅ approved / ⚠️ needs revision / ❌ rejected) · supporting evidence |
 | 7. CEO Briefing | What happened / Why it matters / What should management do next |
-| Ask the Agent | Live RAG Q&A with quick-question dropdown + cited answers |
+| Ask the Agent | Live RAG Q&A — hybrid search + Qwen3 answers with [Doc N] citations |
 
 ---
 
-## 9. Installation & Running
+## 11. Installation & Running
 
 ### Prerequisites
 - Python 3.10+
@@ -274,32 +317,33 @@ source .venv/bin/activate       # Windows: .venv\Scripts\activate
 # 3. Install dependencies
 pip install -r requirements.txt
 
-# 4. Pull the LLM (one-time, ~5 GB)
+# 4. Pull the LLM (one-time download, ~5 GB)
 ollama pull qwen3:8b
-# Ollama auto-starts on Mac; if not: ollama serve
+# Ollama auto-starts on Mac after install. If not running: ollama serve
 
-# 5. Configure
+# 5. Configure environment
 cp .env.example .env
-# Set in .env:
+# Edit .env — set:
 #   OLLAMA_MODEL=qwen3:8b
 #   NEWSAPI_KEY=your_free_key_from_newsapi.org
 
-# 6. Run pipeline (~20-25 min with autonomous agent)
+# 6. Run pipeline (~8-10 min)
 python run_pipeline.py
 
 # 7. Launch dashboard
 python -m streamlit run dashboard.py
+# Opens at http://localhost:8501
 ```
 
 ### Re-running
-ChromaDB deduplicates on document ID — re-runs only add new documents. Run daily for fresh intelligence.
+ChromaDB deduplicates on document ID — re-runs only embed new documents. Run daily for fresh intelligence.
 
 ### Live refresh from dashboard
-Click **Refresh Now** in the sidebar. Streams live pipeline progress and auto-reloads when done.
+Click **🚀 Refresh Now** in the sidebar. Streams live pipeline progress and auto-reloads when done.
 
 ---
 
-## 10. Project Structure
+## 12. Project Structure
 
 ```
 bmw_agent/
@@ -307,61 +351,58 @@ bmw_agent/
 │   └── config.yaml              # All settings — sources, model, retrieval params
 ├── src/
 │   ├── __init__.py
-│   ├── utils.py                 # Config loader, hashing, text cleaning
-│   ├── collectors.py            # 6 collectors + deduplicate
-│   ├── indexer.py               # ChromaDB + BM25 + RRF hybrid search
-│   ├── sentiment.py             # FinBERT (news) + VADER (community)
-│   ├── llm_client.py            # Ollama wrapper + /no_think + JSON extraction
-│   ├── autonomous_agent.py      # Autonomous agent: plan/search/reason/memory/conclude
-│   └── ceo_agent.py             # Recommendation synthesis + executive briefing
+│   ├── utils.py                 # Config loader, SHA-256 hashing, text cleaning
+│   ├── collectors.py            # 6 collectors + two-stage deduplication
+│   ├── indexer.py               # ChromaDB (dense) + BM25 (sparse) + RRF hybrid search
+│   ├── sentiment.py             # FinBERT (news) + VADER (HackerNews)
+│   ├── llm_client.py            # Ollama wrapper + /no_think + robust JSON extraction
+│   └── autonomous_agent.py      # Full agent: research + recommendations + validation + briefing
 ├── data/
-│   ├── raw/                     # documents.jsonl
-│   ├── processed/               # intelligence_report.json, sentiment.json, agent_log.json
-│   └── chroma/                  # Persistent vector store + BM25 pickle
-├── run_pipeline.py              # End-to-end orchestration
-├── dashboard.py                 # Streamlit BMW-themed dashboard
+│   ├── raw/                     # documents.jsonl — all collected documents
+│   ├── processed/               # intelligence_report.json + sentiment.json + agent_log.json
+│   └── chroma/                  # ChromaDB vector store + BM25 pickle
+├── run_pipeline.py              # 5-step end-to-end orchestration
+├── dashboard.py                 # Streamlit dashboard (7 sections + Agent Trace + RAG Q&A)
 ├── requirements.txt
 ├── .env.example
+├── .gitignore
 └── README.md
 ```
 
 ---
 
-## 11. Requirements Coverage
+## 13. Requirements Coverage
 
-| Requirement | Implementation |
-|---|---|
-| 3+ public sources | ✅ 6 sources (PressClub, RSS, Wikipedia, Yahoo, NewsAPI, HackerNews) |
-| 100+ documents | ✅ 150-245 per run |
-| Knowledge repository | ✅ ChromaDB + BM25 |
-| Clean/dedup/embed/index | ✅ utils.py + collectors.py + indexer.py |
-| Identify opportunities | ✅ Autonomous agent dynamically extracts via RAG |
-| Identify risks | ✅ Autonomous agent dynamically extracts via RAG |
-| Identify trends | ✅ Autonomous agent dynamically extracts, shown in dashboard |
-| **Autonomous agent** | ✅ autonomous_agent.py — planning, tool use, memory, self-termination |
-| **Tool usage** | ✅ search / summarise / validate / conclude |
-| **Working memory** | ✅ WorkingMemory carries all findings + query history across steps |
-| **Self-termination** | ✅ Agent concludes when evidence thresholds met |
-| **Agent reasoning log** | ✅ agent_log.json records every decision made |
-| AI CEO agent | ✅ ceo_agent.py — synthesis + prioritization + briefing |
-| Evidence-based recs | ✅ Every rec links to indexed documents with URLs |
-| Open-source LLM only | ✅ Qwen3 8B via Ollama |
-| All 7 dashboard sections | ✅ Including trends tab + competitor tab + public sentiment |
-| README with arch + data flow + tech stack + design decisions + AI pipeline | ✅ This file |
+| Requirement | Status | Implementation |
+|---|---|---|
+| ≥3 independent public sources | ✅ **6 sources** | PressClub, RSS, Wikipedia, Yahoo Finance, NewsAPI, HackerNews |
+| ≥100 collected documents | ✅ **150–245 per run** | All 6 collectors combined |
+| Knowledge repository with efficient retrieval | ✅ | ChromaDB HNSW + BM25Okapi + RRF fusion |
+| Clean / dedup / embed / index | ✅ | utils.py + collectors.py + indexer.py |
+| **Planning before execution** | ✅ | `_plan()` called before every tool — Qwen3 decides tool + query from memory state |
+| **Autonomous decision-making** | ✅ | Agent chooses tools dynamically; rejects early conclude if evidence insufficient |
+| **Tool usage beyond LLM** | ✅ | `search` uses ChromaDB + BM25 (non-LLM); `summarise` uses LLM as compression tool |
+| **Retrieval and use of evidence** | ✅ | `_attach_evidence()` links every finding to real indexed documents with clickable URLs |
+| **Analysis of risks, opportunities, trends** | ✅ | `_tool_search()` extracts all 3 categories; minimum thresholds enforced |
+| **Validation of recommendations** | ✅ | Phase 3 `_validate_recommendations()` — second LLM reviews each rec before CEO sees it |
+| **Goal → Plan → Retrieve → Analyze → Decide → Recommend → Validate** | ✅ | Complete 4-phase agent loop in autonomous_agent.py |
+| Open-source LLM only | ✅ | Qwen3 8B via Ollama — no paid API |
+| All 7 dashboard sections | ✅ | Sections 1–7 + Trend Monitor + Agent Reasoning Trace |
+| README: arch + data flow + tech stack + design decisions + AI pipeline | ✅ | This document |
 
 ---
 
-## 12. Limitations
+## 14. Limitations
 
-- **Scrapers are fragile** — if PressClub HTML changes, RSS + Wikipedia + NewsAPI maintain 100+ docs
-- **Non-determinism** — temperature=0.2 minimises variance but agent query choices differ slightly across runs
-- **Confidence is heuristic** — scores are relative, not calibrated probabilities
-- **HackerNews = tech community** — not general public; stated honestly in dashboard
+- **Scrapers are fragile** — if PressClub HTML layout changes, RSS + Wikipedia + NewsAPI maintain 100+ docs
+- **LLM non-determinism** — temperature=0.2 minimises variance but agent query choices differ slightly across runs
+- **Confidence is heuristic** — scores are relative rankings, not calibrated probabilities
+- **HackerNews = tech community** — proxy for public sentiment, not representative of all demographics
+- **`/no_think` trades depth for speed** — removing it enables deeper reasoning at the cost of ~5x longer pipeline
 - **No financial advice** — all outputs are educational NLP system results
-- **Agent runtime** — autonomous loop takes ~20-25 min vs ~8 min for fixed queries; use MAX_STEPS=12 for demo
 
 ---
 
-## 13. License
+## 15. License
 
-Educational / coursework use only. Third-party content remains property of original publishers.
+Educational / coursework use only. Third-party content (press releases, news articles, Wikipedia) remains the property of its original publishers.
